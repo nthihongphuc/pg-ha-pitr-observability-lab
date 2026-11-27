@@ -1,0 +1,243 @@
+name: pgha
+
+services:
+  pg-primary:
+    build:
+      context: ./docker/postgres-pgbackrest
+      dockerfile: Dockerfile
+    hostname: pg-primary
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-retail_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_PG_PWD}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+      REPLICATOR_USER: ${REPLICATOR_USER:-replicator}
+      REPLICATOR_PASSWORD: ${REPLICATOR_PASSWORD:-CHANGE_ME_LOCAL_REPL_PWD}
+      PG_MONITOR_USER: ${PG_MONITOR_USER:-monitor_user}
+      PG_MONITOR_PASSWORD: ${PG_MONITOR_PASSWORD:-CHANGE_ME_LOCAL_MONITOR_PWD}
+      APP_USER: ${APP_USER:-app_user}
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:-CHANGE_ME_LOCAL_APP_PWD}
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+    ports:
+      - "127.0.0.1:${PG_PRIMARY_PORT:-15432}:5432"
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - pgbackrest_repo:/var/lib/pgbackrest
+      - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./config/pgbackrest/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - ./config/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "gosu postgres pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-retail_ops}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - pgha-net
+
+  pg-standby:
+    build:
+      context: ./docker/postgres-pgbackrest
+      dockerfile: Dockerfile
+    hostname: pg-standby
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      PRIMARY_HOST: pg-primary
+      PRIMARY_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-retail_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      REPLICATOR_USER: ${REPLICATOR_USER:-replicator}
+      REPLICATOR_PASSWORD: ${REPLICATOR_PASSWORD:-CHANGE_ME_LOCAL_REPL_PWD}
+      REPLICATION_SLOT: standby_slot
+    entrypoint: ["/bin/bash", "/usr/local/bin/standby-entrypoint.sh"]
+    ports:
+      - "127.0.0.1:${PG_STANDBY_PORT:-15433}:5432"
+    volumes:
+      - pg_standby_data:/var/lib/postgresql/data
+      - pgbackrest_repo:/var/lib/pgbackrest
+      - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./config/pgbackrest/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - ./config/postgres/standby-entrypoint.sh:/usr/local/bin/standby-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "gosu postgres pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-retail_ops}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks:
+      - pgha-net
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p0
+    hostname: pgbouncer
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      DB_HOST: pg-primary
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-retail_ops}
+      DB_USER: ${APP_USER:-app_user}
+      DB_PASSWORD: ${APP_USER_PASSWORD:-CHANGE_ME_LOCAL_APP_PWD}
+      LISTEN_PORT: "6432"
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "200"
+      DEFAULT_POOL_SIZE: "20"
+      AUTH_TYPE: scram-sha-256
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      STATS_USERS: ${APP_USER:-app_user}
+    ports:
+      - "127.0.0.1:${PGBOUNCER_PORT:-16432}:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U ${APP_USER:-app_user} -d ${POSTGRES_DB:-retail_ops} || nc -z 127.0.0.1 6432"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - pgha-net
+
+  postgres-exporter-primary:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    hostname: postgres-exporter-primary
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      DATA_SOURCE_URI: "pg-primary:5432/${POSTGRES_DB:-retail_ops}?sslmode=disable"
+      DATA_SOURCE_USER: ${PG_MONITOR_USER:-monitor_user}
+      DATA_SOURCE_PASS: ${PG_MONITOR_PASSWORD:-CHANGE_ME_LOCAL_MONITOR_PWD}
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yaml
+    command:
+      - --extend.query-path=/etc/postgres_exporter/queries.yaml
+    ports:
+      - "127.0.0.1:${EXPORTER_PRIMARY_PORT:-19187}:9187"
+    volumes:
+      - ./monitoring/exporter/queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9187/metrics >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pgha-net
+
+  postgres-exporter-standby:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    hostname: postgres-exporter-standby
+    depends_on:
+      pg-standby:
+        condition: service_healthy
+    environment:
+      DATA_SOURCE_URI: "pg-standby:5432/${POSTGRES_DB:-retail_ops}?sslmode=disable"
+      DATA_SOURCE_USER: ${PG_MONITOR_USER:-monitor_user}
+      DATA_SOURCE_PASS: ${PG_MONITOR_PASSWORD:-CHANGE_ME_LOCAL_MONITOR_PWD}
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yaml
+    command:
+      - --extend.query-path=/etc/postgres_exporter/queries.yaml
+    ports:
+      - "127.0.0.1:${EXPORTER_STANDBY_PORT:-19188}:9187"
+    volumes:
+      - ./monitoring/exporter/queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9187/metrics >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pgha-net
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    hostname: prometheus
+    depends_on:
+      postgres-exporter-primary:
+        condition: service_healthy
+      postgres-exporter-standby:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-19090}:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/ready >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pgha-net
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    hostname: alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-19093}:9093"
+    volumes:
+      - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9093/-/ready >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pgha-net
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    hostname: grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-CHANGE_ME_LOCAL_GRAFANA_PWD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pg_ha_sre.json
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-13000}:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    networks:
+      - pgha-net
+
+volumes:
+  pg_primary_data:
+  pg_standby_data:
+  pgbackrest_repo:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  pgha-net:
+    driver: bridge

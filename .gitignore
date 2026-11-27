@@ -1,0 +1,28 @@
+# Local runtime secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Backups, dumps, logs, keys
+*.bak
+*.backup
+*.dump
+*.dmp
+*.log
+*.pem
+*.key
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

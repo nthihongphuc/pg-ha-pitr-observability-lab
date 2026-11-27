@@ -1,0 +1,173 @@
+# Custom Prometheus metrics for PostgreSQL 16 HA & SRE observability
+# Loaded by prometheuscommunity/postgres-exporter via --extend.query-path
+
+pg_custom_standby:
+  master: true
+  query: |
+    SELECT
+      CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS is_in_recovery,
+      CASE
+        WHEN NOT pg_is_in_recovery() THEN 0
+        WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0
+        ELSE COALESCE(EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())), 0)
+      END AS lag_seconds,
+      CASE
+        WHEN NOT pg_is_in_recovery() THEN 0
+        ELSE COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), 0)
+      END AS replay_lag_bytes;
+  metrics:
+    - is_in_recovery:
+        usage: "GAUGE"
+        description: "1 if PostgreSQL node is in hot standby recovery mode, 0 if primary"
+    - lag_seconds:
+        usage: "GAUGE"
+        description: "Standby replay lag in seconds behind last received WAL transaction"
+    - replay_lag_bytes:
+        usage: "GAUGE"
+        description: "Standby WAL replay lag in bytes (receive_lsn - replay_lsn)"
+
+pg_custom_replication:
+  master: true
+  query: |
+    SELECT
+      COALESCE(application_name, 'unknown') AS application_name,
+      COALESCE(state, 'unknown') AS state,
+      MAX(
+        CASE
+          WHEN pg_is_in_recovery() THEN 0
+          ELSE COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), 0)
+        END
+      ) AS replay_lag_bytes,
+      MAX(
+        CASE
+          WHEN pg_is_in_recovery() THEN 0
+          ELSE COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), sent_lsn), 0)
+        END
+      ) AS sent_lag_bytes
+    FROM pg_stat_replication
+    GROUP BY COALESCE(application_name, 'unknown'), COALESCE(state, 'unknown');
+  metrics:
+    - application_name:
+        usage: "LABEL"
+        description: "Standby application_name"
+    - state:
+        usage: "LABEL"
+        description: "Streaming replication state"
+    - replay_lag_bytes:
+        usage: "GAUGE"
+        description: "Bytes between primary current WAL LSN and standby replay_lsn"
+    - sent_lag_bytes:
+        usage: "GAUGE"
+        description: "Bytes between primary current WAL LSN and standby sent_lsn"
+
+pg_custom_xid_wraparound:
+  master: true
+  query: |
+    SELECT
+      datname,
+      age(datfrozenxid)::bigint AS xid_age,
+      ROUND((age(datfrozenxid)::numeric / 2147483647.0) * 100.0, 6) AS xid_pct_towards_wraparound
+    FROM pg_database
+    WHERE datallowconn;
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Database name"
+    - xid_age:
+        usage: "GAUGE"
+        description: "Age of datfrozenxid in transactions"
+    - xid_pct_towards_wraparound:
+        usage: "GAUGE"
+        description: "Percentage of 2^31-1 XID wraparound limit consumed"
+
+pg_custom_table_bloat:
+  master: true
+  query: |
+    SELECT
+      schemaname,
+      relname,
+      COALESCE(n_live_tup, 0) AS n_live_tup,
+      COALESCE(n_dead_tup, 0) AS n_dead_tup,
+      CASE
+        WHEN (COALESCE(n_live_tup, 0) + COALESCE(n_dead_tup, 0)) > 0
+        THEN ROUND((COALESCE(n_dead_tup, 0)::numeric / (COALESCE(n_live_tup, 0) + COALESCE(n_dead_tup, 0))) * 100.0, 2)
+        ELSE 0
+      END AS dead_tuple_ratio_pct
+    FROM pg_stat_user_tables
+    ORDER BY n_dead_tup DESC, relname ASC
+    LIMIT 25;
+  metrics:
+    - schemaname:
+        usage: "LABEL"
+        description: "Schema name"
+    - relname:
+        usage: "LABEL"
+        description: "Table name"
+    - n_live_tup:
+        usage: "GAUGE"
+        description: "Estimated number of live tuples"
+    - n_dead_tup:
+        usage: "GAUGE"
+        description: "Estimated number of dead tuples"
+    - dead_tuple_ratio_pct:
+        usage: "GAUGE"
+        description: "Percentage of dead tuples relative to total tuples"
+
+pg_custom_stat_statements:
+  master: true
+  query: |
+    SELECT
+      queryid::text AS queryid,
+      MIN(LEFT(regexp_replace(query, '\s+', ' ', 'g'), 80)) AS query_sample,
+      SUM(calls) AS calls,
+      COALESCE(ROUND((SUM(total_exec_time) / NULLIF(SUM(calls), 0))::numeric, 3), 0) AS mean_exec_time_ms,
+      ROUND(SUM(total_exec_time)::numeric, 3) AS total_exec_time_ms,
+      SUM(rows) AS rows
+    FROM pg_stat_statements
+    WHERE queryid IS NOT NULL
+    GROUP BY queryid
+    ORDER BY SUM(total_exec_time) DESC
+    LIMIT 10;
+  metrics:
+    - queryid:
+        usage: "LABEL"
+        description: "Normalized pg_stat_statements queryid"
+    - query_sample:
+        usage: "LABEL"
+        description: "Truncated normalized SQL statement"
+    - calls:
+        usage: "COUNTER"
+        description: "Total executions of this normalized query"
+    - mean_exec_time_ms:
+        usage: "GAUGE"
+        description: "Mean execution latency in milliseconds"
+    - total_exec_time_ms:
+        usage: "COUNTER"
+        description: "Cumulative execution time in milliseconds"
+    - rows:
+        usage: "COUNTER"
+        description: "Total rows retrieved or affected"
+
+pg_custom_tx_health:
+  master: true
+  query: |
+    SELECT
+      COALESCE(MAX(EXTRACT(EPOCH FROM (now() - xact_start))), 0) AS max_xact_duration_seconds,
+      COUNT(*) FILTER (WHERE state = 'idle in transaction') AS idle_in_transaction_count,
+      COUNT(*) AS total_client_connections,
+      current_setting('max_connections')::bigint AS max_connections
+    FROM pg_stat_activity
+    WHERE backend_type = 'client backend';
+  metrics:
+    - max_xact_duration_seconds:
+        usage: "GAUGE"
+        description: "Duration in seconds of the longest open client transaction"
+    - idle_in_transaction_count:
+        usage: "GAUGE"
+        description: "Number of client sessions stuck idle in transaction"
+    - total_client_connections:
+        usage: "GAUGE"
+        description: "Current number of client backend connections"
+    - max_connections:
+        usage: "GAUGE"
+        description: "Configured PostgreSQL max_connections ceiling"

@@ -1,0 +1,17 @@
+[project]
+name = "pg-ha-pitr-observability-lab"
+version = "1.0.0"
+description = "PostgreSQL 16 HA streaming replication, PgBouncer pooling, pgBackRest PITR, and Prometheus/Grafana/Alertmanager observability lab"
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

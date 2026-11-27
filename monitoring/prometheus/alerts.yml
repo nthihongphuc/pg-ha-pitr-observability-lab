@@ -1,0 +1,80 @@
+groups:
+  - name: postgresql_ha_sre_alerts
+    interval: 15s
+    rules:
+      - alert: PostgreSQLDown
+        expr: pg_up == 0
+        for: 30s
+        labels:
+          severity: critical
+          team: dbre
+        annotations:
+          summary: "PostgreSQL instance {{ $labels.node }} is unreachable"
+          description: "postgres_exporter reports pg_up == 0 for {{ $labels.node }} (role={{ $labels.role }}) for more than 30 seconds."
+
+      - alert: PostgreSQLReplicationLagHigh
+        expr: pg_custom_standby_lag_seconds > 30 or pg_custom_replication_replay_lag_bytes > 104857600
+        for: 1m
+        labels:
+          severity: critical
+          team: dbre
+        annotations:
+          summary: "High streaming replication lag on {{ $labels.node }}"
+          description: "Replication lag exceeded 30 seconds or 100 MiB WAL replay backlog on {{ $labels.node }}."
+
+      - alert: PostgreSQLConnectionSaturation
+        expr: (pg_custom_tx_health_total_client_connections / clamp_min(pg_custom_tx_health_max_connections, 1)) * 100 > 80
+        for: 2m
+        labels:
+          severity: warning
+          team: dbre
+        annotations:
+          summary: "PostgreSQL connection utilization above 80% on {{ $labels.node }}"
+          description: "Client backend connections on {{ $labels.node }} reached {{ printf \"%.1f\" $value }}% of max_connections. Verify PgBouncer pooling."
+
+      - alert: PostgreSQLXidWraparoundRisk
+        expr: pg_custom_xid_wraparound_xid_pct_towards_wraparound > 50
+        for: 5m
+        labels:
+          severity: critical
+          team: dbre
+        annotations:
+          summary: "Transaction ID (XID) wraparound risk in database {{ $labels.datname }}"
+          description: "Database {{ $labels.datname }} on {{ $labels.node }} consumed {{ printf \"%.2f\" $value }}% of the 2^31 XID limit. Run emergency VACUUM FREEZE."
+
+      - alert: PostgreSQLLongRunningTransaction
+        expr: pg_custom_tx_health_max_xact_duration_seconds > 300
+        for: 1m
+        labels:
+          severity: warning
+          team: dbre
+        annotations:
+          summary: "Long-running transaction detected on {{ $labels.node }}"
+          description: "Oldest open transaction on {{ $labels.node }} has been running for {{ printf \"%.0f\" $value }}s (> 300s), risking vacuum bloat and lock contention."
+
+      - alert: PostgreSQLDeadTupleBloat
+        expr: pg_custom_table_bloat_dead_tuple_ratio_pct > 25 and pg_custom_table_bloat_n_dead_tup > 10000
+        for: 10m
+        labels:
+          severity: warning
+          team: dbre
+        annotations:
+          summary: "High dead tuple bloat on {{ $labels.schemaname }}.{{ $labels.relname }}"
+          description: "Table {{ $labels.schemaname }}.{{ $labels.relname }} on {{ $labels.node }} has {{ printf \"%.1f\" $value }}% dead tuples. Check autovacuum thresholds."
+
+      - alert: PostgreSQLCacheHitRatioLow
+        expr: >
+          (
+            sum by (node, datname) (rate(pg_stat_database_blks_hit[5m]))
+            /
+            clamp_min(sum by (node, datname) (rate(pg_stat_database_blks_hit[5m]) + rate(pg_stat_database_blks_read[5m])), 1)
+          ) < 0.90
+          and
+          sum by (node, datname) (rate(pg_stat_database_blks_hit[5m]) + rate(pg_stat_database_blks_read[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+          team: dbre
+        annotations:
+          summary: "Low buffer cache hit ratio on {{ $labels.node }} ({{ $labels.datname }})"
+          description: "Buffer cache hit ratio fell below 90% (current: {{ printf \"%.2f\" $value }}) for database {{ $labels.datname }} on {{ $labels.node }}."
