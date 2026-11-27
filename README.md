@@ -1,5 +1,16 @@
 # PostgreSQL 16 HA, PgBouncer Pooling, pgBackRest PITR & SRE Observability Lab
 
+[![CI](https://github.com/nthihongphuc/pg-ha-pitr-observability-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/nthihongphuc/pg-ha-pitr-observability-lab/actions/workflows/ci.yml)
+![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
+![PgBouncer](https://img.shields.io/badge/PgBouncer-1.23-336791?style=flat-square)
+![pgBackRest](https://img.shields.io/badge/pgBackRest-PITR-0F766E?style=flat-square)
+![Prometheus](https://img.shields.io/badge/Prometheus-Alertmanager-E6522C?style=flat-square&logo=prometheus&logoColor=white)
+![Grafana](https://img.shields.io/badge/Grafana-11.2-F46800?style=flat-square&logo=grafana&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)](./LICENSE)
+
+[Architecture](#architecture) • [Quickstart](#quickstart) • [Verification](#live-verified-drill-results) • [Static Tests](#static-validation--security-tests) • [License](#license)
+
 A self-contained, reproducible **Database Reliability Engineering (DBRE)** lab running a production-patterned **PostgreSQL 16 High Availability** topology in Docker Compose:
 
 - **Primary / Hot Standby Physical Streaming Replication** with automated `pg_basebackup` bootstrap, physical replication slot (`standby_slot`), `scram-sha-256` authentication, and least-privilege role separation (`replicator`, `monitor_user` with `pg_monitor`, `app_user` scoped to `retail_demo`).
@@ -160,3 +171,10 @@ python -m pytest -v
 Validates Docker Compose topology & healthchecks, PostgreSQL/pgBackRest/PgBouncer least-privilege invariants (`STATS_USERS`, `NOSUPERUSER`, zero `trust`), exporter `GROUP BY` cardinality guards, PromQL delimiter balance and full metric cross-references, Alertmanager routing, Grafana dashboard JSON, Git Bash `MSYS_NO_PATHCONV` & `trap EXIT` script safety, pure LF line endings, and zero RFC 1918 private IPs or hardcoded credentials.
 
 For detailed operational procedures, see [`docs/FAILOVER_AND_PITR_RUNBOOK.md`](docs/FAILOVER_AND_PITR_RUNBOOK.md).
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
+

@@ -1,0 +1,32 @@
+name: CI — PostgreSQL HA, PITR & Observability Validation
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  verify:
+    name: Static Security, PromQL & Compose Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Pytest static & security verification suite
+        run: python -m pytest -v
+
+      - name: Validate Docker Compose configuration
+        run: docker compose --env-file .env.example config --quiet
