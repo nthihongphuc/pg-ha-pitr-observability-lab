@@ -303,6 +303,7 @@ def test_postgresql_and_pgbackrest_config_invariants() -> None:
     pg_conf = (REPO_ROOT / "config/postgres/postgresql.conf").read_text(encoding="utf-8")
     required_pg_settings = [
         "wal_level = replica",
+        "wal_log_hints = on",
         "archive_mode = on",
         "archive_command = 'pgbackrest --stanza=main archive-push %p'",
         "max_wal_senders = 10",
@@ -332,6 +333,13 @@ def test_postgresql_and_pgbackrest_config_invariants() -> None:
     assert init_roles.count("NOSUPERUSER NOCREATEDB NOCREATEROLE") >= 3, (
         "All non-admin roles in 01-init-roles.sh must explicitly enforce NOSUPERUSER NOCREATEDB NOCREATEROLE"
     )
+    for fn_sig in (
+        "pg_catalog.pg_ls_dir(text, boolean, boolean)",
+        "pg_catalog.pg_stat_file(text, boolean)",
+        "pg_catalog.pg_read_binary_file(text)",
+        "pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean)",
+    ):
+        assert fn_sig in init_roles, f"01-init-roles.sh must grant least-privilege pg_rewind function: {fn_sig}"
 
     parser = configparser.ConfigParser()
     parser.read(REPO_ROOT / "config/pgbackrest/pgbackrest.conf", encoding="utf-8")
@@ -346,6 +354,7 @@ def test_drill_scripts_present_and_strict_bash() -> None:
         "scripts/benchmark_pgbouncer.sh",
         "scripts/drill_pitr_pgbackrest.sh",
         "scripts/drill_failover.sh",
+        "scripts/drill_pg_rewind.sh",
     ]
     required_scripts = [
         *drill_scripts,
@@ -373,6 +382,23 @@ def test_drill_scripts_present_and_strict_bash() -> None:
     failover_script = (REPO_ROOT / "scripts/drill_failover.sh").read_text(encoding="utf-8")
     assert "TL_AFTER" in failover_script and "-le" in failover_script, (
         "drill_failover.sh must assert timeline increment on promotion"
+    )
+
+    rewind_script = (REPO_ROOT / "scripts/drill_pg_rewind.sh").read_text(encoding="utf-8")
+    assert "SHOW wal_log_hints;" in rewind_script, (
+        "drill_pg_rewind.sh must verify wal_log_hints is enabled before rewinding"
+    )
+    assert "pg_rewind" in rewind_script and "--source-server=" in rewind_script, (
+        "drill_pg_rewind.sh must execute pg_rewind with --source-server targeting promoted pg-standby"
+    )
+    assert "standby.signal" in rewind_script and "primary_conninfo" in rewind_script, (
+        "drill_pg_rewind.sh must configure standby.signal and primary_conninfo for reverse streaming"
+    )
+    assert "sslmode=prefer" in rewind_script, (
+        "drill_pg_rewind.sh must configure sslmode=prefer on rewind/standby connections"
+    )
+    assert "pg_stat_replication" in rewind_script and "received_tli" in rewind_script, (
+        "drill_pg_rewind.sh must verify reverse streaming state and Timeline 2 received_tli on rejoined standby"
     )
 
     bench_script = (REPO_ROOT / "scripts/benchmark_pgbouncer.sh").read_text(encoding="utf-8")

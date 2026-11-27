@@ -99,8 +99,8 @@ bash scripts/drill_pitr_pgbackrest.sh
    ```
 5. **Redirect PgBouncer / application traffic** to the promoted primary and execute a canary write (`INSERT`) to validate end-to-end read/write availability.
 6. **Post-Failover Re-synchronization of Former Primary**:
-   - In production: run `pg_rewind` (if `wal_log_hints=on` or data checksums are enabled) or re-seed the former primary cleanly with `pg_basebackup -R` targeting the new primary, then re-attach it as a streaming standby.
-   - In this local Docker lab: reset cleanly to initial topology with `docker compose -p pgha down -v && docker compose -p pgha up -d`.
+   - Rejoin the former primary as a Timeline 2 hot standby without a full `pg_basebackup` using the `pg_rewind` procedure in [Section 4](#4-post-failover-primary-rejoin-sop-pg_rewind) (`bash scripts/drill_pg_rewind.sh`), or re-seed cleanly via `pg_basebackup -R` if required WAL segments have been recycled.
+   - To reset this local Docker lab back to its initial Timeline 1 topology, run `docker compose -p pgha down -v && docker compose -p pgha up -d`.
 
 Automated verification script:
 ```bash
@@ -109,7 +109,91 @@ bash scripts/drill_failover.sh
 
 ---
 
-## 4. SRE Alert Response Matrix
+## 4. Post-Failover Primary Rejoin SOP (`pg_rewind`)
+
+After an unplanned or controlled failover where `pg-standby` promotes from Timeline 1 to Timeline 2, `pg_rewind` re-synchronizes the former primary (`pg-primary`) at the block delta level instead of transferring an entire multi-terabyte `pg_basebackup`.
+
+### Prerequisites (PostgreSQL 16)
+1. **Hint-bit WAL logging or data checksums**: `wal_log_hints = on` MUST be enabled in `config/postgres/postgresql.conf` (or the cluster must be initialized with `initdb --data-checksums`), alongside `full_page_writes = on`. Without one of these, `pg_rewind` refuses to rewind diverged pages.
+2. **Clean-Shutdown Rule**: The offline target data directory (`pg-primary` `$PGDATA`) MUST be cleanly shut down (`pg_controldata` reports `Database cluster state: shut down`). Stop the former primary with `SIGINT` (`docker compose -p pgha stop pg-primary` or `pg_ctl -m fast stop`). If the former primary suffered an unclean crash (`in production`), PostgreSQL 13+ `pg_rewind` invokes single-user crash recovery automatically (unless `--no-ensure-shutdown` is specified) before rewinding.
+3. **WAL Availability**: WAL segments back to the last common checkpoint before timeline divergence must still exist in the target's `pg_wal/` (protected by `wal_keep_size = '256MB'`) or be retrievable via `restore_command`.
+4. **Source Server Post-Promotion Checkpoint**: The newly promoted primary (`pg-standby`) must complete at least one `CHECKPOINT` on Timeline 2 so `pg_control` and modified relation pages reflect the new timeline.
+5. **Least-Privilege `pg_rewind` Grants (`scram-sha-256`, zero `trust`)**: Rather than exposing superuser credentials over TCP, `01-init-roles.sh` grants the four official PostgreSQL 16 catalog functions to `replicator` (`NOSUPERUSER NOCREATEDB NOCREATEROLE REPLICATION`) in both `postgres` and `retail_ops`:
+   ```sql
+   GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text, boolean, boolean) TO replicator;
+   GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_file(text, boolean) TO replicator;
+   GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text) TO replicator;
+   GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO replicator;
+   ```
+
+### Step-by-Step Rejoin Procedure
+
+1. **Confirm `wal_log_hints = on` and fence/stop the former primary cleanly**:
+   ```bash
+   docker compose -p pgha stop pg-primary
+   ```
+2. **Promote `pg-standby`, flush `CHECKPOINT`, clear stale standby auto-config, and create a reverse replication slot**:
+   ```bash
+   docker compose -p pgha exec -T -u postgres pg-standby pg_ctl -D /var/lib/postgresql/data promote
+   docker compose -p pgha exec -T -u postgres pg-standby psql -d retail_ops \
+     -c "ALTER SYSTEM RESET primary_conninfo;" \
+     -c "ALTER SYSTEM RESET primary_slot_name;" \
+     -c "SELECT pg_reload_conf();" \
+     -c "CHECKPOINT;" \
+     -c "SELECT pg_create_physical_replication_slot('rejoined_primary_slot');"
+   ```
+3. **Execute `pg_rewind` against the offline former primary `$PGDATA`** (using an ephemeral container so `pg-primary` stays stopped while its volume is rewound):
+   ```bash
+   docker compose -p pgha run --rm --no-deps -T -u postgres \
+     -e PGPASSWORD="$REPLICATOR_PASSWORD" \
+     --entrypoint bash pg-primary -c '
+       PGDATA="/var/lib/postgresql/data"
+       pg_controldata "$PGDATA" | grep -E "Database cluster state|Latest checkpoint'\''s TimeLineID"
+       pg_rewind \
+         --target-pgdata="$PGDATA" \
+         --source-server="host=pg-standby port=5432 user=replicator dbname=postgres sslmode=prefer" \
+         --progress
+     '
+   ```
+4. **Configure `pg-primary` as a Timeline 2 Hot Standby of `pg-standby`**:
+   - Create a `chmod 0600` `${PGDATA}/.pgpass` entry for `pg-standby:5432:*:replicator:<password>` (keeping credentials out of `postgresql.auto.conf`).
+   - Create `${PGDATA}/standby.signal`.
+   - Strip any copied `primary_conninfo` / `primary_slot_name` from `pg-standby` and write reverse standby parameters to `${PGDATA}/postgresql.auto.conf`:
+     ```ini
+     primary_conninfo = 'host=pg-standby port=5432 user=replicator passfile=/var/lib/postgresql/data/.pgpass sslmode=prefer application_name=pg-primary-rejoined'
+     primary_slot_name = 'rejoined_primary_slot'
+     recovery_target_timeline = 'latest'
+     ```
+5. **Start `pg-primary` back up**:
+   ```bash
+   docker compose -p pgha start pg-primary
+   ```
+
+### Post-Rejoin Verification SQL
+
+Run on **rejoined `pg-primary`** (now Hot Standby on Timeline 2):
+```sql
+SELECT pg_is_in_recovery();                          -- expected: t
+SELECT status, received_tli FROM pg_stat_wal_receiver; -- expected: streaming, 2
+```
+
+Run on **promoted `pg-standby`** (now Primary on Timeline 2):
+```sql
+SELECT pg_is_in_recovery();                          -- expected: f
+SELECT timeline_id FROM pg_control_checkpoint();     -- expected: 2
+SELECT application_name, state, sync_state,
+       COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), 0) AS lag_bytes
+FROM pg_stat_replication;                            -- expected: pg-primary-rejoined | streaming | async | 0
+```
+
+Automated end-to-end verification script (simulates genuine Timeline 1 async divergence, executes real block-level `pg_rewind`, verifies diverged writes are discarded, and validates live reverse Timeline 2 streaming):
+```bash
+bash scripts/drill_pg_rewind.sh
+```
+
+---
+
+## 5. SRE Alert Response Matrix
 
 | Alert Name | Severity | Threshold | Immediate DBRE Triage |
 |---|---|---|---|

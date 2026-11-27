@@ -13,7 +13,7 @@
 
 A self-contained, reproducible **Database Reliability Engineering (DBRE)** lab running a production-patterned **PostgreSQL 16 High Availability** topology in Docker Compose:
 
-- **Primary / Hot Standby Physical Streaming Replication** with automated `pg_basebackup` bootstrap, physical replication slot (`standby_slot`), `scram-sha-256` authentication, and least-privilege role separation (`replicator`, `monitor_user` with `pg_monitor`, `app_user` scoped to `retail_demo`).
+- **Primary / Hot Standby Physical Streaming Replication & `pg_rewind` Rejoin** with automated `pg_basebackup` bootstrap, `wal_log_hints = on`, physical replication slots (`standby_slot` / `rejoined_primary_slot`), `scram-sha-256` authentication, and least-privilege role separation (`replicator` with minimal `pg_rewind` catalog grants, `monitor_user` with `pg_monitor`, `app_user` scoped to `retail_demo`).
 - **PgBouncer Transaction Pooling** (`POOL_MODE=transaction`, `DEFAULT_POOL_SIZE=20`, `MAX_CLIENT_CONN=200`, `AUTH_TYPE=scram-sha-256`) shielding PostgreSQL from connection storms above `max_connections=100`.
 - **pgBackRest Continuous WAL Archiving & Point-in-Time Recovery (PITR)** executing real Full + Incremental backups and restoring an accidentally dropped financial ledger table to an exact UTC recovery target with verified **RTO** and **RPO**.
 - **Full SRE Observability Stack** (`postgres_exporter` with custom SQL collectors, **Prometheus** with 7 production SRE alert rules, **Alertmanager** severity routing & inhibition, and **Grafana** with auto-provisioned datasource and prebuilt **PostgreSQL HA & SRE Observability** dashboard).
@@ -46,7 +46,7 @@ All ports bind exclusively to `127.0.0.1` on isolated high ports (configurable v
 
 | Service | Image / Build | Host Endpoint | Purpose |
 |---|---|---|---|
-| `pg-primary` | Custom `postgres:16` + `pgbackrest` | `127.0.0.1:15432` | Primary OLTP node (`wal_level=replica`, `archive_mode=on`, `pg_stat_statements`) |
+| `pg-primary` | Custom `postgres:16` + `pgbackrest` | `127.0.0.1:15432` | Primary OLTP node (`wal_level=replica`, `wal_log_hints=on`, `archive_mode=on`, `pg_stat_statements`) |
 | `pg-standby` | Custom `postgres:16` + `pgbackrest` | `127.0.0.1:15433` | Automated `pg_basebackup` hot standby streaming from `standby_slot` |
 | `pgbouncer` | `edoburu/pgbouncer:v1.23.1-p0` | `127.0.0.1:16432` | Transaction-mode connection pooler (`200` client -> `20` server slots) |
 | `postgres-exporter-primary` | `prometheuscommunity/postgres-exporter:v0.15.0` | `127.0.0.1:19187` | Primary built-in + custom lag/XID/bloat/`pg_stat_statements` metrics |
@@ -69,11 +69,15 @@ docker compose -p pgha up -d --build
 # 3. Verify all containers are healthy
 docker compose -p pgha ps
 
-# 4. Run the four automated DBRE verification drills
+# 4. Run the five automated DBRE verification drills
 bash scripts/verify_replication.sh
 bash scripts/benchmark_pgbouncer.sh
 bash scripts/drill_pitr_pgbackrest.sh
 bash scripts/drill_failover.sh
+
+# (Reset to pristine Timeline 1 before running the standalone pg_rewind rejoin drill)
+docker compose -p pgha down -v && docker compose -p pgha up -d
+bash scripts/drill_pg_rewind.sh
 
 # 5. Clean teardown (removes only the 'pgha' project containers, network, and volumes)
 docker compose -p pgha down -v
@@ -122,7 +126,19 @@ Every drill below was executed live against the Docker Compose stack (`PostgreSQ
 - **Measured Promotion RTO**: **`1.47 seconds`**
 - **Live Prometheus Detection**: Within one 15s scrape cycle, `pg_up{node="pg-primary"}` dropped to `0`, `pg_custom_standby_is_in_recovery{node="pg-standby"}` flipped `1 -> 0`, and `PostgreSQLDown` (`severity=critical`) fired and routed to Alertmanager `sre-critical-webhook`.
 
-### 5. Observability & Config Verification
+### 5. Post-Failover Primary Rejoin via `pg_rewind` (`scripts/drill_pg_rewind.sh`)
+- Verified `wal_log_hints = on` and active Timeline `1` streaming replication, then simulated a genuine async-lag Timeline `1` write divergence on `pg-primary` prior to clean `SIGINT` shutdown (`Database cluster state: shut down`), followed by `pg-standby` promotion (`Timeline 1 -> 2`), post-failover write, `CHECKPOINT`, and reverse slot provisioning (`rejoined_primary_slot`).
+- Executed offline block-level **`pg_rewind`** against `pg-primary`'s `$PGDATA` targeting `--source-server="host=pg-standby port=5432 user=replicator dbname=postgres sslmode=prefer"` using the least-privilege non-superuser `replicator` role (`scram-sha-256`, zero `trust`):
+  - **Divergence / Rewind Window**: diverged at `0/5000148` (TL `1`), rewound from last common checkpoint `0/3000060` (TL `1`), copying **`69 MB`** (`70,864 kB` / `94 MB` source) with `pg_rewind: Done!`.
+  - **Measured `pg_rewind` + Standby Config Time**: **`3.11 seconds`** (`standby.signal`, `0600` `.pgpass`, `primary_conninfo` with `sslmode=prefer`, `recovery_target_timeline = 'latest'`).
+  - **Rejoined `pg-primary` Mode & Timeline**: **`pg_is_in_recovery() = t`**, **`received_tli = 2`** (Timeline `1 -> 2` proof).
+  - **Reverse Streaming State on `pg-standby`**: `pg-primary-rejoined|streaming|async|0/500A2F8|0/500A2F8|0` (**`0 bytes`** replay lag).
+  - **Diverged Timeline 1 Row Rewound/Discarded**: **`0`** (verified erased by `pg_rewind`).
+  - **Pre-Failover + Post-Failover + Live Reverse Write Verification**: **`3 / 3`** authoritative rows verified on rejoined `pg-primary`.
+  - **Measured `pg_rewind` Rejoin RTO**: **`6.45 seconds`** (offline `pg_rewind` -> container boot -> reverse Timeline `2` streaming).
+  - **Live Prometheus Verification**: `pg_custom_standby_is_in_recovery` flipped live to `pg-primary=1` (Hot Standby) and `pg-standby=0` (New Primary) with all **8 / 8** containers `(healthy)`.
+
+### 6. Observability & Config Verification
 - All **8 / 8** Docker Compose services reach `(healthy)` with zero `FATAL` peer-authentication loops in PostgreSQL logs.
 - `promtool check config` & `promtool check rules`: **PASS** (`7 rules found`).
 - `amtool check-config`: **PASS** (`1 inhibit rules`, `2 receivers`).
@@ -141,10 +157,10 @@ pg-ha-pitr-observability-lab/
 ├── config/
 │   ├── pgbackrest/pgbackrest.conf              # Stanza 'main', gz compression, retention policy
 │   └── postgres/
-│       ├── postgresql.conf                     # Streaming replication, archive_command, pg_stat_statements
+│       ├── postgresql.conf                     # Streaming replication, wal_log_hints=on, archive_command, pg_stat_statements
 │       ├── pg_hba.conf                         # Strict scram-sha-256 authentication (zero trust rules)
 │       ├── standby-entrypoint.sh               # Automated pg_basebackup + replication slot bootstrap
-│       └── init/                               # Least-privilege roles, retail_demo schema, stanza init
+│       └── init/                               # Least-privilege roles (+ pg_rewind grants), retail_demo schema, stanza init
 ├── monitoring/
 │   ├── exporter/queries.yaml                   # Custom SQL collectors (lag, XID age, bloat, slow SQL, tx health)
 │   ├── prometheus/{prometheus.yml,alerts.yml}  # Scrape config & 7 SRE alert rules
@@ -154,8 +170,9 @@ pg-ha-pitr-observability-lab/
 │   ├── verify_replication.sh                   # Drill 1: Streaming replication & zero-lag write probe
 │   ├── benchmark_pgbouncer.sh                  # Drill 2: Direct vs PgBouncer + over-subscription burst benchmark
 │   ├── drill_pitr_pgbackrest.sh                # Drill 3: Full/Incr backup, DROP TABLE disaster & PITR RTO/RPO
-│   └── drill_failover.sh                       # Drill 4: Primary outage, pg_ctl promote, timeline 1->2 & write test
-├── docs/FAILOVER_AND_PITR_RUNBOOK.md           # Production SOPs for PITR, Failover, and Alert Triage
+│   ├── drill_failover.sh                       # Drill 4: Primary outage, pg_ctl promote, timeline 1->2 & write test
+│   └── drill_pg_rewind.sh                      # Drill 5: Offline pg_rewind primary rejoin & reverse TL 2 streaming
+├── docs/FAILOVER_AND_PITR_RUNBOOK.md           # Production SOPs for PITR, Failover, pg_rewind Rejoin & Alert Triage
 └── tests/test_lab_configs.py                   # Automated pytest validation suite
 ```
 
